@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -21,9 +22,15 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -580,6 +587,52 @@ public class TestUtilDownloads extends BaseTest {
 		String url = wmri.getHttpBaseUrl() + "/file.zip";
 		assertThrows(IOException.class, () -> NetUtil.downloadFile(url, dir));
 		assertThat(Files.exists(dir.resolve("file.zip")), is(false));
+	}
+
+	@Test
+	@Timeout(60)
+	void testConcurrentDownloadsOfSameUrl(WireMockRuntimeInfo wmri) throws Exception {
+		// Like several jbang processes fetching the same foojay JSON at once (#2447).
+		// The slow body makes the downloads overlap.
+		StringBuilder body = new StringBuilder();
+		for (int i = 0; i < 2000; i++) {
+			body.append("line ").append(i).append('\n');
+		}
+		String content = body.toString();
+		stubFor(get(urlEqualTo("/packages.json"))
+			.willReturn(aResponse()
+				.withHeader("Content-Type", "application/json")
+				.withBody(content)
+				.withChunkedDribbleDelay(10, 500)));
+
+		String url = wmri.getHttpBaseUrl() + "/packages.json";
+		ExecutorService pool = Executors.newFixedThreadPool(4);
+		List<CompletableFuture<String>> results = new ArrayList<>();
+		for (int i = 0; i < 4; i++) {
+			results.add(CompletableFuture.supplyAsync(() -> {
+				try {
+					return Util.readString(NetUtil.downloadAndCacheFile(url));
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+			}, pool));
+		}
+		try {
+			for (CompletableFuture<String> result : results) {
+				assertThat(result.get(30, TimeUnit.SECONDS), is(content));
+			}
+		} finally {
+			pool.shutdownNow();
+		}
+
+		Path saveDir = NetUtil.getUrlCacheDir(url);
+		assertThat(Util.readString(saveDir.resolve("packages.json")), is(content));
+		// and no temp dirs are left behind
+		try (Stream<Path> files = Files.list(saveDir.getParent())) {
+			assertThat(files.map(p -> p.getFileName().toString()).collect(Collectors.toList()),
+					containsInAnyOrder(saveDir.getFileName().toString(),
+							NetUtil.getCacheMetaDir(saveDir).getFileName().toString()));
+		}
 	}
 
 	/**

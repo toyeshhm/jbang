@@ -27,6 +27,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
@@ -441,29 +442,35 @@ public class NetUtil {
 		static ResultHandler downloadToTempDir(Path saveDir, Path metaSaveDir,
 				BiFunction<Path, Path, ResultHandler> downloader) {
 			return (conn) -> {
-				// create a temp directory for the downloaded content
-				Path saveTmpDir = saveDir.getParent().resolve(saveDir.getFileName() + ".tmp");
-				Path saveOldDir = saveDir.getParent().resolve(saveDir.getFileName() + ".old");
-				Path metaTmpDir = metaSaveDir.getParent().resolve(metaSaveDir.getFileName() + ".tmp");
-				Path metaOldDir = metaSaveDir.getParent().resolve(metaSaveDir.getFileName() + ".old");
+				// create temp directories for the downloaded content, unique to this
+				// download so concurrent downloads of the same URL (for example from
+				// several jbang processes) don't write into or delete each other's
+				Files.createDirectories(saveDir.getParent());
+				Files.createDirectories(metaSaveDir.getParent());
+				Path saveTmpDir = Files.createTempDirectory(saveDir.getParent(), saveDir.getFileName() + ".tmp");
+				Path metaTmpDir = Files.createTempDirectory(metaSaveDir.getParent(),
+						metaSaveDir.getFileName() + ".tmp");
+				Path saveOldDir = saveTmpDir.resolveSibling(saveTmpDir.getFileName() + ".old");
+				Path metaOldDir = metaTmpDir.resolveSibling(metaTmpDir.getFileName() + ".old");
 				try {
-					deletePath(saveTmpDir, true);
-					deletePath(saveOldDir, true);
-					deletePath(metaTmpDir, true);
-					deletePath(metaOldDir, true);
-
 					Path saveFilePath = downloader.apply(saveTmpDir, metaTmpDir).handle(conn);
 
-					// temporarily save the old content
-					if (Files.isDirectory(saveDir)) {
-						Files.move(saveDir, saveOldDir);
-					}
-					if (Files.isDirectory(metaSaveDir)) {
-						Files.move(metaSaveDir, metaOldDir);
-					}
+					// temporarily save the old content, unless another download moved it already
+					moveIfExists(saveDir, saveOldDir);
+					moveIfExists(metaSaveDir, metaOldDir);
 					// rename the folder to its final name
-					Files.move(saveTmpDir, saveDir);
-					Files.move(metaTmpDir, metaSaveDir);
+					try {
+						Files.move(saveTmpDir, saveDir);
+						Files.move(metaTmpDir, metaSaveDir);
+					} catch (IOException ex) {
+						// another download of the same URL finished first, use its content
+						Path cached = saveDir.resolve(saveFilePath.getFileName());
+						if (!Files.isRegularFile(cached)) {
+							throw ex;
+						}
+						deletePath(saveTmpDir, true);
+						deletePath(metaTmpDir, true);
+					}
 					// remove any old content
 					deletePath(saveOldDir, true);
 					deletePath(metaOldDir, true);
@@ -488,9 +495,22 @@ public class NetUtil {
 							// Ignore
 						}
 					}
+					// a concurrent download may have taken their place, then drop them
+					deletePath(saveOldDir, true);
+					deletePath(metaOldDir, true);
 					throw th;
 				}
 			};
+		}
+
+		static void moveIfExists(Path source, Path target) throws IOException {
+			if (Files.isDirectory(source)) {
+				try {
+					Files.move(source, target);
+				} catch (NoSuchFileException ex) {
+					// Ignore, a concurrent download moved it away first
+				}
+			}
 		}
 
 		static ResultHandler handleUnmodified(Path cachedFile, ResultHandler okHandler) {
